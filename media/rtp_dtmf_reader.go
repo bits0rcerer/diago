@@ -4,6 +4,7 @@
 package media
 
 import (
+	"container/list"
 	"context"
 	"io"
 	"log/slog"
@@ -14,11 +15,9 @@ type RTPDtmfReader struct {
 	reader       io.Reader
 	packetReader *RTPPacketReader
 
-	lastTimestamp uint32
-
-	lastEv  DTMFEvent
-	dtmf    rune
-	dtmfEnd bool
+	dtmfEvents          list.List
+	latestDtmfTimestamp uint32
+	currentEvent        *DTMFEvent
 }
 
 // RTP DTMF writer is midleware for reading DTMF events
@@ -52,58 +51,71 @@ func (w *RTPDtmfReader) Read(b []byte) (int, error) {
 	if err := DTMFDecode(b, &ev); err != nil {
 		slog.Error("Failed to decode DTMF event", "error", err)
 	}
-	w.processDTMFEvent(ev, hdr.Marker || w.lastTimestamp != hdr.Timestamp)
-	w.lastTimestamp = hdr.Timestamp
+	w.processDTMFEvent(ev, hdr.Timestamp)
 	return n, nil
 }
 
-func (w *RTPDtmfReader) processDTMFEvent(ev DTMFEvent, mbit bool) {
+func (w *RTPDtmfReader) processDTMFEvent(ev DTMFEvent, timestamp uint32) {
 	if DefaultLogger().Handler().Enabled(context.Background(), slog.LevelDebug) {
 		// Expensive call on logger
-		DefaultLogger().Debug("Processing DTMF event", "ev", ev, "mbit", mbit)
+		DefaultLogger().Debug("Processing DTMF event", "ev", ev, "timestamp", timestamp)
 	}
+
+	_, ok := dtmfEventMappingRev[ev.Event]
+	if !ok {
+		// Not a dtmf event
+		return
+	}
+
+	// Only inspect event packets for the latest and ongoing event
+	if timestamp < w.latestDtmfTimestamp {
+		return
+	}
+	w.latestDtmfTimestamp = timestamp
+
+	if w.currentEvent != nil {
+		// We have an ongoing event
+		if w.currentEvent.Event != ev.Event {
+			// Ongoing event implicitly ended by new event
+			w.dtmfEvents.PushBack(dtmfEventMappingRev[w.currentEvent.Event])
+			w.currentEvent = nil
+		} else {
+			// Update for the ongoing event
+
+			if ev.Duration < w.currentEvent.Duration {
+				// Received invalid or out of order packet
+				return
+			}
+
+			*w.currentEvent = ev
+		}
+	} else {
+		// store current event
+		w.currentEvent = new(DTMFEvent)
+		*w.currentEvent = ev
+	}
+
 	if ev.EndOfEvent {
-		if w.lastEv.Duration == 0 {
-			// Ignore this packet if we had no lastEv set
-			// This can be also due to EndEvent retransmission
-			return
-		}
-		// Does this match to our last ev
-		// Consider Event can be 0, that is why we check is also lastEv.Duration set
-		if w.lastEv.Event != ev.Event {
+		// Received an event end
+
+		if ev.Duration == 0 {
+			// Invalid event
 			return
 		}
 
-		// More for PSTN check
-		// dur := ev.Duration - w.lastEv.Duration
-		// if dur <= 3*160 { // Expect at least ~50ms duration
-		// 	DefaultLogger().Debug("Received DTMF packet but short duration", "dur", dur)
-		// 	return
-		// }
+		w.dtmfEvents.PushBack(dtmfEventMappingRev[ev.Event])
+		w.currentEvent = nil
 
-		w.dtmf = DTMFToRune(ev.Event)
-		w.dtmfEnd = true
-		w.lastEv = DTMFEvent{}
-		return
+		// We can assume that the next timestamp has to be at least current timestamp + 1
+		// This way we can filter out retransmissions of the end packet
+		w.latestDtmfTimestamp += 1
 	}
-
-	// if ev.Duration == 0 {
-	// 	// Should be ignored
-	// 	return
-	// }
-
-	// Keep playing until new marker is set
-	if !mbit {
-		return
-	}
-
-	// New packet
-	w.lastEv = ev
 }
 
 func (w *RTPDtmfReader) ReadDTMF() (rune, bool) {
-	defer func() { w.dtmfEnd = false }()
-	return w.dtmf, w.dtmfEnd
-	// dtmf, ok := <-w.dtmfCh
-	// return DTMFToRune(dtmf), ok
+	if front := w.dtmfEvents.Front(); front != nil {
+		w.dtmfEvents.Remove(front)
+		return front.Value.(rune), true
+	}
+	return 0, false
 }
